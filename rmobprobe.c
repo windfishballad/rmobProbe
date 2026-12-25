@@ -474,6 +474,7 @@ typedef struct Block
 	int cached;
 	size_t rawSize;
 	size_t bytes;
+	int oneByte; /* distances: 1 byte for each position instead of 2 */
 	uint32_t* ranks; /* extra data: number of entries before each group of RANK_STEP positions */
 	uint8_t* raw;
 } Block;
@@ -596,7 +597,24 @@ static Block* readBlock(const Table* t, int type, uint64_t number)
 		}
 	}
 
-	block->bytes = sizeof(Block) + info.rawSize + nRanks * sizeof(uint32_t);
+	/*
+	 * When blocks are never evicted, memory matters most. Nearly all the blocks of distances only have values which fit in one byte, so that the
+	 * second half, with the high bytes, is all zeros and doesn't need to be kept
+	 */
+	if(!RMOB_CACHE_MB && (type == TYPE_DTO) && !block->raw[n] && !memcmp(block->raw + n, block->raw + n + 1, (size_t) n - 1))
+	{
+		uint8_t* low = (uint8_t*) malloc((size_t) n);
+		if(low)
+		{
+			memcpy(low, block->raw, (size_t) n);
+			free(block->raw);
+			block->raw = low;
+			block->rawSize = (size_t) n;
+			block->oneByte = 1;
+		}
+	}
+
+	block->bytes = sizeof(Block) + block->rawSize + nRanks * sizeof(uint32_t);
 	return block;
 }
 
@@ -786,7 +804,7 @@ static int readDto(const Table* t, uint64_t index, int* dto)
 	if(!block)
 		return 0;
 	uint64_t i = index % t->blockSize[TYPE_DTO];
-	*dto = block->raw[i] | (block->raw[block->rawSize / 2 + i] << 8);
+	*dto = block->oneByte ? block->raw[i] : block->raw[i] | (block->raw[block->rawSize / 2 + i] << 8);
 	releaseBlock(block);
 	return 1;
 }
