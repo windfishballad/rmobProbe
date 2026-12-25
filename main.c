@@ -9,7 +9,7 @@
 
 #include "rmobprobe.h"
 
-#define DEFAULT_PATH "/mnt/ssd-0/rMob:/mnt/hdd-0/dto:/mnt/hdd-1/xtra"
+#define DEFAULT_PATH "/mnt/ssd-0/rMob:/mnt/ssd-1/dto:/mnt/ssd-1/xtra"
 
 static int parseFen(const char* fen, RmobPosition* p)
 {
