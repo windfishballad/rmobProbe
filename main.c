@@ -110,7 +110,7 @@ static const char* format(int rmob, char* buffer, size_t size)
 static int probe(const char* fen, const char* accrualText)
 {
 	RmobPosition p;
-	int rmob, dto, accrual = 0;
+	int rmob, accrual = 0;
 	char text[32];
 
 	if(!parseFen(fen, &p))
@@ -124,17 +124,19 @@ static int probe(const char* fen, const char* accrualText)
 		return 0;
 	}
 
-	int ok;
-	if(accrual)
+	RmobOutcome outcome;
+	int ok = rmob_probe_outcome(&p, accrual, &outcome);
+
+	if(ok)
 	{
-		if((ok = rmob_probe_seasoned(&p, accrual, &rmob, &dto)))
-			printf("rmob %s score %d dto %d\n", format(rmob, text, sizeof(text)), rmob, dto);
-		else if((ok = rmob_probe_seasoned(&p, accrual, &rmob, NULL))) /* no .dto file */
-			printf("rmob %s score %d\n", format(rmob, text, sizeof(text)), rmob);
+		printf("rmob %s score %d dto %d", format(outcome.rmob, text, sizeof(text)), outcome.rmob, outcome.dto);
+		if(outcome.hold && !outcome.forced) /* otherwise it is not a part of the line */
+			printf(" hold %d", outcome.hold);
+		if(!outcome.forced)
+			printf(outcome.gives_up ? " not forced, gives up" : outcome.yields ? " not forced, yields" : " not forced");
+		printf("\n");
 	}
-	else if((ok = rmob_probe_dto(&p, &rmob, &dto)))
-		printf("rmob %s score %d dto %d\n", format(rmob, text, sizeof(text)), rmob, dto);
-	else if((ok = rmob_probe(&p, &rmob))) /* no .dto file */
+	else if((ok = rmob_probe_seasoned(&p, accrual, &rmob, NULL))) /* no .dto file */
 		printf("rmob %s score %d\n", format(rmob, text, sizeof(text)), rmob);
 
 	if(!ok)

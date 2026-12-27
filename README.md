@@ -32,6 +32,20 @@ The last argument of `rmob_probe_seasoned` can be `NULL` if only the score is ne
 
 Probe functions return 1 on success and 0 if the position is not covered. They can be called from several threads. Scores, accruals and how to maintain an accrual during a game are described in `rmobprobe.h`.
 
+### Distances
+
+`rmob_probe_outcome(&p, accrual, &outcome)` gives the score with the two distances:
+
+- `dto`: moves of the side which benefits from the score, until the score is there for good. 0 only if the score is the accrual and nobody can undo it. **A game can be stopped when the score is the accrual and `dto` is 0**, not just when the score is the accrual.
+- `forced`: 1 if the side which benefits from the score can force the end within `dto` of its moves, whatever the other side does.
+- `hold`: only useful if `forced` is 0. Plies until the accrual is undone, by a reset or because the side which conceded it obtains something better. 0 if no accrual is held.
+- `yields`: 1 if the accrual can only be undone by giving a forced end.
+- `gives_up`: 1 if it can't even be undone in this way. `hold` is then the time until a forced end is given for nothing.
+
+For instance, in `8/8/6Q1/3K4/8/5q2/7k/8 w - - 0 1` with the accrual `-G5.5`, the score is `-G5.5`, `dto` 6 and `hold` 11, not forced, yields: white has conceded `G5.5` and can undo this in 11 plies with a queen trade, but black can then force `G5.5` for good, after 6 of its moves in total.
+
+To choose a move, use `rmob_after_move` and `rmob_best`, see `rmobprobe.h`. The README of rmobTB describes the rule.
+
 ### Stockfish
 
 Squares are numbered in the same way. From a `Position pos`:

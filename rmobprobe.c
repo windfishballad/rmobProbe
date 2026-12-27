@@ -33,7 +33,7 @@
 enum { TYPE_RMOB, TYPE_DTO, TYPE_XTRA, TYPES };
 
 static const char* const extensions[TYPES] = {"rmob", "dto", "xtra"};
-static const uint32_t versions[TYPES] = {2, 1, 2};
+static const uint32_t versions[TYPES] = {2, 5, 6};
 
 typedef struct FileHeader
 {
@@ -474,7 +474,7 @@ typedef struct Block
 	int cached;
 	size_t rawSize;
 	size_t bytes;
-	int oneByte; /* distances: 1 byte for each position instead of 2 */
+	int oneByte; /* distances: 1 byte for each value instead of 2 */
 	uint32_t* ranks; /* extra data: number of entries before each group of RANK_STEP positions */
 	uint8_t* raw;
 } Block;
@@ -545,6 +545,11 @@ static uint32_t xtraCount(const uint8_t* raw, uint64_t n, uint64_t i, int beta)
 	return !beta && (count == XTRA_INDEPENDENT) ? 0 : count;
 }
 
+static int isZero(const uint8_t* bytes, size_t n)
+{
+	return !bytes[0] && !memcmp(bytes, bytes + 1, n - 1);
+}
+
 /* Decompresses a block, returns NULL if anything is wrong with it */
 
 static Block* readBlock(const Table* t, int type, uint64_t number)
@@ -554,7 +559,7 @@ static Block* readBlock(const Table* t, int type, uint64_t number)
 
 	if(!locateBlock(t, type, number, &info))
 		return NULL;
-	if((type == TYPE_DTO && info.rawSize != 2 * n) || (type == TYPE_XTRA && (info.rawSize < 1 + 2 * n || (info.rawSize - 1 - 2 * n) % 4)))
+	if((type == TYPE_DTO && info.rawSize != 4 * n) || (type == TYPE_XTRA && (info.rawSize < 1 + 2 * n || (info.rawSize - 1 - 2 * n) % 6)))
 		return NULL;
 
 	Block* block = (Block*) calloc(1, sizeof(Block));
@@ -590,7 +595,7 @@ static Block* readBlock(const Table* t, int type, uint64_t number)
 					block->ranks[i / RANK_STEP] = rank;
 				rank += xtraCount(block->raw, n, i, 0) + xtraCount(block->raw, n, i, 1);
 			}
-		if(!block->ranks || (block->raw[0] > XTRA_DIFFERENCES) || (rank != (info.rawSize - 1 - 2 * n) / 4))
+		if(!block->ranks || (block->raw[0] > XTRA_DIFFERENCES) || (rank != (info.rawSize - 1 - 2 * n) / 6))
 		{
 			freeBlock(block);
 			return NULL;
@@ -599,17 +604,18 @@ static Block* readBlock(const Table* t, int type, uint64_t number)
 
 	/*
 	 * When blocks are never evicted, memory matters most. Nearly all the blocks of distances only have values which fit in one byte, so that the
-	 * second half, with the high bytes, is all zeros and doesn't need to be kept
+	 * high bytes are all zeros and don't need to be kept
 	 */
-	if(!RMOB_CACHE_MB && (type == TYPE_DTO) && !block->raw[n] && !memcmp(block->raw + n, block->raw + n + 1, (size_t) n - 1))
+	if(!RMOB_CACHE_MB && (type == TYPE_DTO) && isZero(block->raw + n, (size_t) n) && isZero(block->raw + 3 * n, (size_t) n))
 	{
-		uint8_t* low = (uint8_t*) malloc((size_t) n);
+		uint8_t* low = (uint8_t*) malloc(2 * (size_t) n);
 		if(low)
 		{
 			memcpy(low, block->raw, (size_t) n);
+			memcpy(low + n, block->raw + 2 * n, (size_t) n);
 			free(block->raw);
 			block->raw = low;
-			block->rawSize = (size_t) n;
+			block->rawSize = 2 * (size_t) n;
 			block->oneByte = 1;
 		}
 	}
@@ -798,20 +804,22 @@ static int readRmob(const Table* t, uint64_t index, int* rmob)
 	return 1;
 }
 
-static int readDto(const Table* t, uint64_t index, int* dto)
+static int readDto(const Table* t, uint64_t index, int* dto, int* hold)
 {
 	Block* block = acquireBlock(t, TYPE_DTO, index);
 	if(!block)
 		return 0;
 	uint64_t i = index % t->blockSize[TYPE_DTO];
-	*dto = block->oneByte ? block->raw[i] : block->raw[i] | (block->raw[block->rawSize / 2 + i] << 8);
+	size_t n = block->rawSize / (block->oneByte ? 2 : 4);
+	*dto = block->oneByte ? block->raw[i] : block->raw[i] | (block->raw[n + i] << 8);
+	*hold = block->oneByte ? block->raw[n + i] : block->raw[2 * n + i] | (block->raw[3 * n + i] << 8); /* with HOLD_WAITS */
 	releaseBlock(block);
 	return 1;
 }
 
-/* Value of a position with an accrual, see tbcompress.h in rmobTB. dto can be NULL if it is not needed */
+/* Value of a position with an accrual, see tbcompress.h in rmobTB. dto and hold can be NULL if they are not needed */
 
-static int readSeasoned(const Table* t, uint64_t index, int accrual, int* rmob, int* dto)
+static int readSeasoned(const Table* t, uint64_t index, int accrual, int* rmob, int* dto, int* hold)
 {
 	int fresh, level = accrual > 0 ? accrual : -accrual;
 
@@ -823,7 +831,7 @@ static int readSeasoned(const Table* t, uint64_t index, int accrual, int* rmob, 
 	if(level < (fresh > 0 ? fresh : -fresh))
 	{
 		*rmob = fresh;
-		return !dto || readDto(t, index, dto);
+		return !dto || readDto(t, index, dto, hold);
 	}
 
 	Block* block = acquireBlock(t, TYPE_XTRA, index);
@@ -839,11 +847,11 @@ static int readSeasoned(const Table* t, uint64_t index, int accrual, int* rmob, 
 		*rmob = fresh;
 		needsFreshDto = 1;
 		if(dto)
-			*dto = 0;
+			*dto = *hold = 0;
 	}
 	else
 	{
-		size_t total = (size_t) (block->rawSize - 1 - 2 * n) / 4, begin = block->ranks[i / RANK_STEP];
+		size_t total = (size_t) (block->rawSize - 1 - 2 * n) / 6, begin = block->ranks[i / RANK_STEP];
 		for(uint64_t j = i - i % RANK_STEP; j < i; j++)
 			begin += xtraCount(raw, n, j, 0) + xtraCount(raw, n, j, 1);
 
@@ -851,6 +859,8 @@ static int readSeasoned(const Table* t, uint64_t index, int accrual, int* rmob, 
 		const uint8_t* scores = accruals + total;
 		const uint8_t* dtoLow = accruals + 2 * total;
 		const uint8_t* dtoHigh = accruals + 3 * total; /* with the flag */
+		const uint8_t* holdLow = accruals + 4 * total;
+		const uint8_t* holdHigh = accruals + 5 * total;
 
 		/* Entries for a conceded accrual come first, then the ones for a secured accrual. Both start from the highest accrual */
 
@@ -860,18 +870,24 @@ static int readSeasoned(const Table* t, uint64_t index, int accrual, int* rmob, 
 		while((next < end) && (accruals[next] >= level))
 			next++;
 
-		if((next == begin) || (dtoHigh[next - 1] & (XTRA_TRACKS >> 8))) /* the value is the accrual itself, also before the first entry */
+		if((next == begin) || (dtoHigh[next - 1] & (XTRA_TRACKS >> 8))) /* the score is the accrual itself, in 0 before the first entry */
 		{
 			*rmob = accrual;
 			if(dto)
-				*dto = 0;
+			{
+				*dto = next == begin ? 0 : dtoLow[next - 1] | ((dtoHigh[next - 1] & 7) << 8);
+				*hold = next == begin ? 0 : holdLow[next - 1] | (holdHigh[next - 1] << 8);
+			}
 		}
 		else
 		{
 			int differences = raw[0] == XTRA_DIFFERENCES;
 			*rmob = ((scores[next - 1] + (differences ? fresh + 128 : 0)) & 255) - 128;
 			if(dto)
+			{
 				*dto = dtoLow[next - 1] | ((dtoHigh[next - 1] & 7) << 8);
+				*hold = holdLow[next - 1] | (holdHigh[next - 1] << 8);
+			}
 			needsFreshDto = differences;
 		}
 	}
@@ -880,9 +896,10 @@ static int readSeasoned(const Table* t, uint64_t index, int accrual, int* rmob, 
 
 	if(dto && needsFreshDto)
 	{
-		int freshDto;
-		ok = readDto(t, index, &freshDto);
+		int freshDto = 0, freshHold = 0;
+		ok = readDto(t, index, &freshDto, &freshHold);
 		*dto = (*dto + freshDto) & 2047;
+		*hold = (*hold + freshHold) & 65535;
 	}
 	return ok;
 }
@@ -979,20 +996,133 @@ static const Table* locate(const RmobPosition* p, uint64_t* index)
 	return t && positionIndex(t, &b, index) ? t : NULL;
 }
 
-/* 1 if (rmob1, dto1) is better than (rmob2, dto2): win fast, lose slowly */
+/* Whether a side has an accrual at least as good for it as the score, which the other side then tries to undo. For the side to play */
 
-/*
- * Outcomes for a side which has an accrual (negative if it has conceded it). With equal scores, the side which has to make progress,
- * for which the score is better than the accrual, prefers the shortest distance and the other one the longest.
- */
-
-static int isBetter(int rmob1, int dto1, int rmob2, int dto2, int accrual)
+static int isHeld(int rmob, int accrual)
 {
-	if(rmob1 != rmob2)
-		return rmob1 > rmob2;
-	if(rmob1 == accrual)
-		return 0;
-	return rmob1 > accrual ? dto1 < dto2 : dto1 > dto2;
+	return accrual < 0 ? (rmob >= accrual) && (rmob <= 0) : (accrual > 0) && (rmob <= accrual) && (rmob >= 0);
+}
+
+static int benefits(int rmob, int accrual)
+{
+	return rmob ? rmob > 0 : accrual > 0;
+}
+
+static int isLonger(int hold1, int hold2) /* 0 is for ever */
+{
+	return hold2 && (!hold1 || (hold1 > hold2));
+}
+
+/* Order of preference between moves with the same score, the highest is the best */
+
+static int preference(const RmobOutcome* move, int held, int good)
+{
+	if(!held)
+		return good ? move->forced : !move->forced;
+	if(good)
+		return move->forced ? 3 : !move->yields ? 0 : move->gives_up ? 1 : 2;
+	if(!move->forced)
+		return !move->yields ? 5 : move->gives_up ? 1 : 3;
+	return move->hold == 1 ? 4 : move->hold ? 2 : 0; /* undone by this move, not undone yet, or there for good */
+}
+
+/* Not used by a side which only has moves giving a forced end */
+
+static int compare(const RmobOutcome* a, const RmobOutcome* b, int accrual)
+{
+	if(a->rmob != b->rmob)
+		return a->rmob > b->rmob ? 1 : -1;
+
+	int held = isHeld(a->rmob, accrual), good = benefits(a->rmob, accrual), difference = preference(a, held, good) - preference(b, held, good);
+
+	if(difference)
+		return difference > 0 ? 1 : -1;
+	if(held && !a->forced && (a->hold != b->hold))
+		return (a->hold > b->hold) == (good && !a->yields) ? 1 : -1;
+	return a->dto == b->dto ? 0 : (a->dto < b->dto) == good ? 1 : -1;
+}
+
+RMOB_API int rmob_best(const RmobOutcome* moves, int n, int accrual, RmobOutcome* position)
+{
+	int best = 0, allForced = 1, hold = -1;
+
+	for(int i = 1; i < n; i++)
+		if(compare(moves + i, moves + best, accrual) > 0)
+			best = i;
+
+	int score = moves[best].rmob, good = benefits(score, accrual), held = isHeld(score, accrual);
+
+	for(int i = 0; i < n; i++)
+		if(moves[i].rmob == score)
+			allForced &= moves[i].forced;
+
+	if(!good && allForced) /* then only dto matters */
+		for(int i = 0; i < n; i++)
+			if((moves[i].rmob == score) && (moves[i].dto > moves[best].dto))
+				best = i;
+
+	RmobOutcome res = moves[best];
+
+	if(good ? res.forced : allForced)
+	{
+		for(int i = 0; i < n; i++)
+			if((moves[i].rmob == score) && moves[i].forced && ((hold < 0) || (good ? isLonger(moves[i].hold, hold) : isLonger(hold, moves[i].hold))))
+				hold = moves[i].hold;
+		res.hold = held ? hold : 0;
+	}
+	else if(res.forced) /* the best move gives a forced end, but not all of them */
+	{
+		res.forced = 0;
+		res.yields = held;
+		res.gives_up = held && (res.hold != 1);
+		res.hold = held;
+	}
+
+	if(position)
+		*position = res;
+	return best;
+}
+
+/* Adds an en passant capture to the outcome of the other moves, or of another capture */
+
+static void addCapture(RmobOutcome* res, const RmobOutcome* capture, int accrual)
+{
+	if((res->rmob == capture->rmob) && !benefits(res->rmob, accrual) && res->yields)
+	{
+		/* The other moves don't all give a forced end, so the capture is only one way to undo the accrual */
+		int longest = !res->gives_up && (res->hold == 1) && (res->dto > capture->dto) ? res->dto : capture->dto;
+		*res = *capture;
+		if(capture->forced)
+		{
+			res->dto = longest;
+			res->forced = 0;
+			res->yields = 1;
+		}
+		return;
+	}
+	RmobOutcome both[2] = {*res, *capture};
+	rmob_best(both, 2, accrual, res);
+}
+
+RMOB_API void rmob_after_move(const RmobOutcome* child, int reset, int conceded, int accrual, RmobOutcome* res)
+{
+	int score = -child->rmob, held = isHeld(score, accrual);
+
+	/* The accrual is undone by a reset, or when the side which had conceded it obtains something better */
+	int undone = reset || ((accrual < 0) && (conceded > -accrual));
+	int settled = !undone && (score == accrual) && !child->hold;
+
+	res->hold = !held || settled ? 0 : undone ? 1 : child->hold + (child->hold != 0);
+	res->dto = settled ? 0 : child->dto + (score > 0);
+	res->rmob = score;
+	res->forced = child->forced;
+	res->yields = held && !undone && child->yields;
+	res->gives_up = res->yields && child->gives_up;
+}
+
+RMOB_API int rmob_mobility(int moves, int in_check)
+{
+	return (moves > 0) && (moves < 64) ? 127 - 2 * moves - (in_check ? 0 : 1) : 0;
 }
 
 static int isLegal(const RmobPosition* next) /* after a move */
@@ -1064,14 +1194,14 @@ static int ownMobility(const RmobPosition* p)
 	return 127 - 2 * nMoves - (isAttacked(p, lsb(p->kings & us), !black) ? 0 : 1);
 }
 
-static int probeFresh(const RmobPosition* p, int* rmob, int* dto);
+static int probeFresh(const RmobPosition* p, RmobOutcome* res, int scoreOnly);
 
 /*
  * The tables ignore en passant. Finds the best legal en passant capture, which is a reset: *found is 0 if there is none.
- * dto can be NULL. Returns 0 on failure.
+ * Distances are only read if scoreOnly is 0. Returns 0 on failure.
  */
 
-static int probeEnPassant(const RmobPosition* p, int* found, int* rmob, int* dto)
+static int probeEnPassant(const RmobPosition* p, int* found, RmobOutcome* res, int scoreOnly)
 {
 	int black = p->black_to_play ? 1 : 0, ep = p->ep_square;
 	*found = 0;
@@ -1106,93 +1236,115 @@ static int probeEnPassant(const RmobPosition* p, int* found, int* rmob, int* dto
 		if(isAttacked(&next, lsb(next.kings & (black ? next.black : next.white)), !black))
 			continue;
 
-		int score, distance = 0;
-		if(!probeFresh(&next, &score, dto ? &distance : NULL))
+		RmobOutcome after, outcome;
+		if(!probeFresh(&next, &after, scoreOnly))
 			return 0;
 
-		score = -score;
-		if(score > 0)
-			distance++;
-
-		if(!*found && dto)
+		if(!*found && !scoreOnly)
 			accrual = -ownMobility(p);
-		if(accrual && (score == accrual)) /* already conceded */
-			distance = 0;
 
-		if(!*found || isBetter(score, distance, *rmob, dto ? *dto : 0, accrual))
-		{
-			*found = 1;
-			*rmob = score;
-			if(dto)
-				*dto = distance;
-		}
+		rmob_after_move(&after, 1, 0, accrual, &outcome);
+
+		if(*found)
+			addCapture(res, &outcome, accrual);
+		else
+			*res = outcome;
+		*found = 1;
 	}
 
 	return 1;
 }
 
-/* p is valid. dto can be NULL */
+/* The highest bit of the hold in the files is set if the end is not forced, the next one if the accrual can only be undone by giving a forced end */
 
-static int probeFresh(const RmobPosition* p, int* rmob, int* dto)
+static void setForced(RmobOutcome* res)
 {
-	int score, distance = 0, epFound, epScore = 0, epDistance = 0;
+	res->forced = !(res->hold & 32768);
+	res->yields = (res->hold & 16384) != 0;
+	res->gives_up = (res->hold & 8192) != 0;
+	res->hold &= 8191;
+}
+
+/* p is valid */
+
+static int probeFresh(const RmobPosition* p, RmobOutcome* res, int scoreOnly)
+{
+	RmobOutcome ep = {0, 0, 0, 0, 0, 0};
+	int epFound;
 	uint64_t index;
 	const Table* t = locate(p, &index);
 
-	if(!t || !readRmob(t, index, &score) || (dto && !readDto(t, index, &distance)))
+	res->dto = res->hold = 0;
+
+	if(!t || !readRmob(t, index, &(res->rmob)) || (!scoreOnly && !readDto(t, index, &(res->dto), &(res->hold))))
 		return 0;
-	if(!probeEnPassant(p, &epFound, &epScore, dto ? &epDistance : NULL))
+	setForced(res);
+	if(!probeEnPassant(p, &epFound, &ep, scoreOnly))
 		return 0;
 
 	/*
 	 * If en passant is the only legal move, the table sees a mate or a stalemate which is not there. -127 is always improved on. With other
 	 * moves, -126 is a stalemate which can be forced later: a real value
 	 */
-	if(epFound && (((score == -126) && !ownMobility(p)) || isBetter(epScore, epDistance, score, distance, dto ? -ownMobility(p) : 0)))
-	{
-		score = epScore;
-		distance = epDistance;
-	}
+	if(epFound && (res->rmob == -126) && !ownMobility(p))
+		*res = ep;
+	else if(epFound)
+		addCapture(res, &ep, scoreOnly ? 0 : -ownMobility(p));
 
-	*rmob = score;
-	if(dto)
-		*dto = distance;
 	return 1;
 }
 
 /* ------------------------------------------------- Interface ------------------------------------------------- */
 
-RMOB_API int rmob_probe(const RmobPosition* position, int* rmob)
+static int probe(const RmobPosition* position, int accrual, RmobOutcome* res, int scoreOnly)
 {
-	return isValid(position) && probeFresh(position, rmob, NULL);
+	if((accrual > RMOB_MAX_ACCRUAL) || (accrual < -RMOB_MAX_ACCRUAL) || !isValid(position))
+		return 0;
+	if(!accrual)
+		return probeFresh(position, res, scoreOnly);
+
+	RmobOutcome ep;
+	int epFound;
+	uint64_t index;
+
+	if(!probeEnPassant(position, &epFound, &ep, 1) || epFound) /* just after a reset, there can't be an accrual */
+		return 0;
+
+	const Table* t = locate(position, &index);
+	res->dto = res->hold = 0;
+	int ok = t && readSeasoned(t, index, accrual, &(res->rmob), scoreOnly ? NULL : &(res->dto), &(res->hold));
+	setForced(res);
+	return ok;
 }
 
-RMOB_API int rmob_probe_dto(const RmobPosition* position, int* rmob, int* dto)
+RMOB_API int rmob_probe_outcome(const RmobPosition* position, int accrual, RmobOutcome* outcome)
 {
-	return isValid(position) && probeFresh(position, rmob, dto);
+	RmobOutcome res;
+	if(!probe(position, accrual, &res, 0))
+		return 0;
+	*outcome = res;
+	return 1;
 }
 
 RMOB_API int rmob_probe_seasoned(const RmobPosition* position, int accrual, int* rmob, int* dto)
 {
-	if(!accrual)
-		return isValid(position) && probeFresh(position, rmob, dto);
-	if((accrual > RMOB_MAX_ACCRUAL) || (accrual < -RMOB_MAX_ACCRUAL) || !isValid(position))
+	RmobOutcome res;
+	if(!probe(position, accrual, &res, !dto))
 		return 0;
-
-	int epFound, epScore = 0, score = 0, distance = 0;
-	uint64_t index;
-
-	if(!probeEnPassant(position, &epFound, &epScore, NULL) || epFound) /* just after a reset, there can't be an accrual */
-		return 0;
-
-	const Table* t = locate(position, &index);
-	if(!t || !readSeasoned(t, index, accrual, &score, dto ? &distance : NULL))
-		return 0;
-
-	*rmob = score;
+	*rmob = res.rmob;
 	if(dto)
-		*dto = distance;
+		*dto = res.dto;
 	return 1;
+}
+
+RMOB_API int rmob_probe(const RmobPosition* position, int* rmob)
+{
+	return rmob_probe_seasoned(position, 0, rmob, NULL);
+}
+
+RMOB_API int rmob_probe_dto(const RmobPosition* position, int* rmob, int* dto)
+{
+	return rmob_probe_seasoned(position, 0, rmob, dto);
 }
 
 static void closeTable(Table* t)
